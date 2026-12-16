@@ -1798,120 +1798,235 @@ namespace ZenStatesDebugTool
             return Hardware.Locked(() => cpu.smu.SendSmuCommand(testMailbox, cmd, ref args));
         }
 
-        private void ScanSmuRange(uint start, uint end, uint step, uint offset)
+        // Ported from upstream 85742ea. Only SMN addresses of the SMU mailbox region (0x3B10000 - 0x3B10FFF)
+        // are touched; the scan stays inside it.
+        private const uint SmuMailboxRegionEnd = 0x03B10FFC;
+
+        // Highest argument address that leaves room for the 6 argument registers inside the region
+        private const uint SmuScanLastArgAddress = SmuMailboxRegionEnd - 5 * 4;
+
+        // Farthest response register from its message register (0x3C Zen 1, 0x4C Zen 2+, 0x60 older APUs)
+        private const uint SmuScanMaxRspDistance = 0x60;
+
+        private const uint SmuScanGetVersion = 0x02;   // Get SMU version: answers OK (0x01), version in argument 0
+        private const uint SmuScanTestMessage = 0x01;  // Test message: answers OK, argument 0 + 1
+
+        // A response register holds the status of the last message: OK or one of the error codes
+        private static bool IsSmuStatus(uint value) => value == 0x01 || (value >= 0xFC && value <= 0xFF);
+
+        private int smuScanProbes;
+        private bool smuScanAborted;
+        private string smuScanAbortDetail;
+
+        // Reads the registers once, without writing anything
+        private Dictionary<uint, uint> ReadSmuRegion(uint start, uint end)
         {
-            matches = new List<SmuAddressSet>();
-
-            List<KeyValuePair<uint, uint>> temp = new List<KeyValuePair<uint, uint>>();
-
-            if (step == 0 || end < start || (ulong)end - start > 65536) throw new ApplicationException("Invalid or excessively large SMU scan range.");
-            for (ulong address = start; address <= end; address += step)
+            var values = new Dictionary<uint, uint>();
+            for (uint address = start; address <= end && address <= SmuMailboxRegionEnd; address += 4)
             {
                 Hardware.ThrowIfClosing();
-                start = (uint)address;
-                ulong smuRspAddress = (ulong)start + offset;
-
-                // Each cpu access is locked individually (not the whole loop) because the
-                // match-found branch below marshals to the UI thread with a synchronous
-                // Invoke; holding Hardware.Sync across that would risk a cross-thread deadlock.
-                if (Hardware.Locked(() => cpu.ReadDword(start)) != 0xFFFFFFFF)
-                {
-                    // Send unknown command 0xFF to each pair of this start and possible response addresses
-                    if (Hardware.Locked(() => cpu.WriteDwordEx(start, 0xFF)))
-                    {
-                        Thread.Sleep(10);
-
-                        while (smuRspAddress <= end)
-                        {
-                            uint rspAddr = (uint)smuRspAddress;
-                            // Expect UNKNOWN_CMD status to be returned if the mailbox works
-                            if (Hardware.Locked(() => cpu.ReadDword(rspAddr)) == 0xFE)
-                            {
-                                // Send Get_SMU_Version command
-                                if (Hardware.Locked(() => cpu.WriteDwordEx(start, 0x2)))
-                                {
-                                    Thread.Sleep(10);
-                                    if (Hardware.Locked(() => cpu.ReadDword(rspAddr)) == 0x1)
-                                        temp.Add(new KeyValuePair<uint, uint>(start, (uint)smuRspAddress));
-                                }
-                            }
-                            smuRspAddress += step;
-                        }
-                    }
-                }
-
-
+                uint read = address;
+                values[address] = Hardware.Locked(() => cpu.ReadDword(read));
             }
+            return values;
+        }
 
-            if (temp.Count > 0)
+        // Sends a message without arguments the way the firmware expects it: only when the mailbox is idle (response
+        // not 0), clear the response, write the message, wait for the response. Returns the response, 0 if none came
+        // (then the response register gets its old value back, in case it was not a mailbox).
+        //
+        // The whole exchange holds the app's hardware lock and the cross-process PCI bus mutex (reentrant, so the
+        // core's own locked reads and writes inside still work), so no other SMU command can interleave with a probe.
+        private uint ProbeSmuMailbox(uint msgAddress, uint rspAddress, uint msg)
+        {
+            return Hardware.Locked(() =>
             {
-                for (var i = 0; i < temp.Count; i++)
+                if (!Mutexes.WaitPciBus(5000))
+                    return 0u;
+
+                try
                 {
-                    Debug.WriteLine($"{temp[i].Key:X8}: {temp[i].Value:X8}");
-                }
+                    // Wait until the mailbox is idle (a command still running has response 0)
+                    uint previous;
+                    Stopwatch idle = Stopwatch.StartNew();
+                    while ((previous = cpu.ReadDword(rspAddress)) == 0 && idle.ElapsedMilliseconds < 200)
+                        Thread.Sleep(1);
+                    if (previous == 0)
+                        return 0u;
 
-                Debug.WriteLine("");
-            }
+                    if (!cpu.WriteDwordEx(rspAddress, 0))
+                        return 0u;
 
-            List<uint> possibleArgAddresses = new List<uint>();
-
-            foreach (var pair in temp)
-            {
-                Debug.WriteLine($"Testing {pair.Key:X8}: {pair.Value:X8}");
-
-                if (TrySettings(pair.Key, pair.Value, 0xFFFFFFFF, 0x2, 0xFF) == SMU.Status.OK)
-                {
-                    ulong smuArgAddress = (ulong)pair.Value + 4;
-                    while (smuArgAddress <= end)
+                    if (cpu.WriteDwordEx(msgAddress, msg))
                     {
-                        uint argAddr = (uint)smuArgAddress;
-                        if (Hardware.Locked(() => cpu.ReadDword(argAddr)) == cpu.smu.Version)
+                        Stopwatch watch = Stopwatch.StartNew();
+                        do
                         {
-                            possibleArgAddresses.Add((uint)smuArgAddress);
+                            uint response = cpu.ReadDword(rspAddress);
+                            if (response != 0)
+                                return response;
+                            Thread.Sleep(1);
                         }
-                        smuArgAddress += step;
+                        while (watch.ElapsedMilliseconds < 50);
                     }
+
+                    cpu.WriteDwordEx(rspAddress, previous);
+                    return 0u;
                 }
-
-                // Verify the arg address returns correct value (should be test argument + 1)
-                foreach (var address in possibleArgAddresses)
+                finally
                 {
-                    uint testArg = 0xFAFAFAFA;
-                    var retries = 3;
+                    Mutexes.ReleasePciBus();
+                }
+            });
+        }
 
-                    while (retries > 0)
-                    {
-                        testArg++;
-                        retries--;
+        // The known RSMU must keep answering while the scan runs; if it stops, the scan stops writing
+        private bool IsRsmuResponding()
+        {
+            Mailbox rsmu = cpu.smu.Rsmu;
+            if (rsmu == null || rsmu.SMU_ADDR_MSG == 0 || rsmu.SMU_ADDR_RSP == 0)
+                return true;
 
-                        // Send test command
-                        if (TrySettings(pair.Key, pair.Value, address, 0x1, testArg) == SMU.Status.OK)
-                            if (Hardware.Locked(() => cpu.ReadDword(address)) != testArg + 1)
-                                retries = -1;
-                    }
+            // Up to about a second: the SMU can be slow to answer while it is busy
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                if (ProbeSmuMailbox(rsmu.SMU_ADDR_MSG, rsmu.SMU_ADDR_RSP, SmuScanGetVersion) == 0x01)
+                    return true;
+                Thread.Sleep(100);
+            }
+            return false;
+        }
 
-                    if (retries == 0)
-                    {
-                        matches.Add(new SmuAddressSet(pair.Key, pair.Value, address));
+        // Finds mailboxes with the message register in [start, end] and the response register 'offset' to 0x60 bytes
+        // after it (upstream 85742ea). The old scan wrote an unknown command to every register of the range, which
+        // could hang the SMU. Now nothing is written blindly:
+        // 1. The range is read once. A pair can only be a mailbox when the message register holds a message ID
+        //    (0 - 0xFF) and the response register a status (OK or an error code). That leaves few candidates.
+        // 2. Each candidate gets one harmless message, Get SMU version, with the normal mailbox protocol (only when
+        //    idle, response cleared first). A register that does not answer gets its old value back.
+        // 3. The argument register is the one after the response register that then holds the SMU version; it is
+        //    verified with three test messages (argument + 1 must come back).
+        // After every write the known RSMU must still answer, otherwise the scan stops.
+        // Every dword is considered, so the step argument only documents the historical layout.
+        private void ScanSmuRange(uint start, uint end, uint step, uint offset)
+        {
+            if (smuScanAborted)
+                return;
 
-                        string responseString =
-                                $"CMD:  0x{pair.Key:X8}" +
-                                Environment.NewLine +
-                                $"RSP:  0x{pair.Value:X8}" +
-                                Environment.NewLine +
-                                $"ARG:  0x{address:X8}" +
-                                Environment.NewLine +
-                                Environment.NewLine;
+            if (step == 0 || end < start || (ulong)end - start > 65536) throw new ApplicationException("Invalid or excessively large SMU scan range.");
 
-                        Invoke(new MethodInvoker(delegate
-                        {
-                            PrependResult(responseString);
-                        }));
+            Dictionary<uint, uint> values = ReadSmuRegion(start, end + SmuScanMaxRspDistance);
+            var candidates = new List<KeyValuePair<uint, uint>>();
 
-                        break;
-                    }
+            // Registers of the known mailboxes are never probed in the wrong role (a response or argument register
+            // written as a message register, or the other way round)
+            var notMessage = new HashSet<uint>();
+            var notResponse = new HashSet<uint>();
+            foreach (Mailbox known in new Mailbox[] { cpu.smu.Rsmu, cpu.smu.Mp1Smu, cpu.smu.Hsmp })
+            {
+                if (known == null || known.SMU_ADDR_MSG == 0)
+                    continue;
+                notMessage.Add(known.SMU_ADDR_RSP);
+                notResponse.Add(known.SMU_ADDR_MSG);
+                for (uint i = 0; i < 6; i++)
+                {
+                    notMessage.Add(known.SMU_ADDR_ARG + i * 4);
+                    notResponse.Add(known.SMU_ADDR_ARG + i * 4);
                 }
             }
+
+            for (uint msgAddress = start; msgAddress <= end; msgAddress += 4)
+            {
+                if (notMessage.Contains(msgAddress) || !values.TryGetValue(msgAddress, out uint msgValue) || msgValue > 0xFF)
+                    continue;
+
+                for (uint rspAddress = msgAddress + offset; rspAddress <= msgAddress + SmuScanMaxRspDistance; rspAddress += 4)
+                {
+                    if (!notResponse.Contains(rspAddress) && values.TryGetValue(rspAddress, out uint rspValue) && IsSmuStatus(rspValue))
+                        candidates.Add(new KeyValuePair<uint, uint>(msgAddress, rspAddress));
+                }
+            }
+
+            Debug.WriteLine($"SMU scan 0x{start:X8}-0x{end:X8}: {candidates.Count} candidate pair(s)");
+
+            var pairs = new List<KeyValuePair<uint, uint>>();
+            var usedRegisters = new HashSet<uint>();
+
+            foreach (KeyValuePair<uint, uint> candidate in candidates)
+            {
+                Hardware.ThrowIfClosing();
+                if (usedRegisters.Contains(candidate.Key) || usedRegisters.Contains(candidate.Value))
+                    continue;
+
+                smuScanProbes++;
+                bool isMailbox = ProbeSmuMailbox(candidate.Key, candidate.Value, SmuScanGetVersion) == 0x01;
+
+                if (!IsRsmuResponding())
+                {
+                    smuScanAborted = true;
+                    smuScanAbortDetail = $"0x{candidate.Key:X8} / 0x{candidate.Value:X8} (probe {smuScanProbes})";
+                    Debug.WriteLine($"SMU scan stopped: RSMU no longer answers after probing {smuScanAbortDetail}");
+                    return;
+                }
+
+                if (!isMailbox)
+                    continue;
+
+                pairs.Add(candidate);
+                usedRegisters.Add(candidate.Key);
+                usedRegisters.Add(candidate.Value);
+                Debug.WriteLine($"SMU scan: command 0x{candidate.Key:X8}, response 0x{candidate.Value:X8}");
+            }
+
+            foreach (KeyValuePair<uint, uint> pair in pairs)
+            {
+                Hardware.ThrowIfClosing();
+                // Skip mailboxes already found by an earlier range
+                if (matches.Any(m => m.MsgAddress == pair.Key && m.RspAddress == pair.Value))
+                    continue;
+
+                if (ProbeSmuMailbox(pair.Key, pair.Value, SmuScanGetVersion) != 0x01)
+                    continue;
+
+                uint version = cpu.smu.Version;
+                foreach (uint argAddress in ReadSmuRegion(pair.Value + 4, SmuScanLastArgAddress)
+                    .Where(entry => entry.Value == version)
+                    .Select(entry => entry.Key))
+                {
+                    if (!VerifySmuArgAddress(pair.Key, pair.Value, argAddress))
+                        continue;
+
+                    matches.Add(new SmuAddressSet(pair.Key, pair.Value, argAddress));
+                    string responseString =
+                        $"CMD:  0x{pair.Key:X8}" + Environment.NewLine +
+                        $"RSP:  0x{pair.Value:X8}" + Environment.NewLine +
+                        $"ARG:  0x{argAddress:X8}" + Environment.NewLine + Environment.NewLine;
+
+                    // Outside the hardware lock: never hold it across a synchronous Invoke
+                    Invoke(new MethodInvoker(() => PrependResult(responseString)));
+                    break;
+                }
+            }
+        }
+
+        // The test message must return every one of three different arguments + 1
+        private bool VerifySmuArgAddress(uint msgAddress, uint rspAddress, uint argAddress)
+        {
+            uint testArg = 0xFAFAFAFA;
+            for (int i = 0; i < 3; i++)
+            {
+                testArg++;
+                uint[] args = new uint[6];
+                args[0] = testArg;
+
+                testMailbox.SMU_ADDR_MSG = msgAddress;
+                testMailbox.SMU_ADDR_RSP = rspAddress;
+                testMailbox.SMU_ADDR_ARG = argAddress;
+
+                if (Hardware.Locked(() => cpu.smu.SendSmuCommand(testMailbox, SmuScanTestMessage, ref args)) != SMU.Status.OK || args[0] != testArg + 1)
+                    return false;
+            }
+            return true;
         }
 
 
@@ -1955,6 +2070,12 @@ namespace ZenStatesDebugTool
                     SetStatusText("Scanning SMU addresses, please wait...");
                 }));
 
+                // Results accumulate across the ranges below (a later range skips mailboxes already found)
+                matches = new List<SmuAddressSet>();
+                smuScanProbes = 0;
+                smuScanAborted = false;
+                smuScanAbortDetail = null;
+
                 switch (cpu.info.codeName)
                 {
                     case Cpu.CodeName.BristolRidge:
@@ -1981,8 +2102,9 @@ namespace ZenStatesDebugTool
                         break;
                     case Cpu.CodeName.Raphael:
                     case Cpu.CodeName.GraniteRidge:
-                        ScanSmuRange(0x03B10500, 0x03B10998, 8, 0x3C);
-                        // ScanSmuRange(0x03B10500, 0x03B10AFF, 4, 0x4C);
+                        // The RSMU message register is not 8-byte aligned here (0x3B10524); the scan checks every
+                        // dword and probes only registers that look like a mailbox (upstream 85742ea)
+                        ScanSmuRange(0x03B10500, 0x03B10AFF, 4, 0x3C);
                         break;
                     case Cpu.CodeName.Rome:
                         ScanSmuRange(0x03B10500, 0x03B10AFF, 4, 0x4C);
@@ -2321,7 +2443,13 @@ namespace ZenStatesDebugTool
             comboBoxMailboxSelect.SelectedIndex = index;
             SetButtonsState();
             //ResetSmuAddresses();
-            SetStatusText("Scan Complete.");
+            if (smuScanAborted)
+            {
+                SetStatusText("SMU scan stopped: the RSMU stopped answering.");
+                HandleError($"The SMU scan stopped because the RSMU stopped answering after probing {smuScanAbortDetail}. A restart may be needed.");
+            }
+            else
+                SetStatusText($"Scan Complete. Probed {smuScanProbes} candidate pair(s), found {matches.Count} mailbox(es).");
         }
 
         private void ButtonPciScan_Click(object sender, EventArgs e)
