@@ -42,3 +42,35 @@ It does not claim that each upstream implementation was copied verbatim:
 References: [upstream tip](https://github.com/irusanov/SMUDebugTool/commit/fdac4ff33784a07e816bea78f2026508a9eeacc4),
 [implementation notes](remaining-updates-implementation.md),
 [GitHub token event behavior](https://docs.github.com/en/actions/concepts/security/github_token).
+
+## Reconciliation through 74a5f27
+
+Upstream v1.44 and v1.45 (20 commits) conflicted with this fork in 13 files, mostly
+`SettingsForm` designer layout. A deliberate `ours` strategy merge records the reviewed
+upstream tip `74a5f2776ae5b3a354055fc142005f618746f403` and keeps this fork's tested tree.
+The fixes marked *Ported* below were adapted in follow-up commits on the same integration branch.
+Items marked *Not adopted* are deliberate choices, not oversights. They can be revisited as
+separate feature work.
+
+| Commit | Disposition in this fork |
+| --- | --- |
+| `db60c38` Update packages | Not adopted. This fork uses `PackageReference` with its own pinned versions (`dependencies.lock.json`), not `packages.config`. |
+| `88c064e`, `158b5ca` Scheduled task rework | Not adopted. The startup/profile apply flow was redesigned here (profiles, guided CO optimizer). Upstream's task and notification rework targets its own UI. |
+| `6f3661e`, `284bb7f`, `ad13ef8` Version bumps | Superseded by this fork's version sequence. |
+| `30e3c49` PBO limits, InpOut check, notifications, core bump | Not adopted for now. PBO limit editing and the InpOut usage check are candidate features. They need their own hardware validation against the pinned core (`3bb1dad`). The upstream core submodule bump does not apply: this fork builds `vendor/ZenStates-Core` from source at its own pin. |
+| `49da970`, `9a336e8`, `46f2ee0` Themes, tab colours, log-panel toggle | Not adopted. The theming system (`Theming/*`) would restyle every form and conflicts with this fork's DPI-aware layouts. It is a candidate for a separate UI project. |
+| `ae21c80` BCLK info in P-states tab | Not adopted for now. This is a candidate small feature, adaptable to the fork's frequency layout. |
+| `5e4828b` Manual OC replaces PROCHOT checkbox | Not adopted. It changes tuning semantics and needs hardware validation first. |
+| `85742ea` SMU mailbox scan, splash screen | **Ported (scan).** The scan now reads the region once, probes only registers that look like a mailbox, holds the lock across each probe, restores registers that do not answer, and stops if the RSMU stops answering. The old scan wrote `0xFF` to every register. This port follows this fork's `Hardware.Locked` rule and never holds the lock across `Invoke`. Raphael and Granite Ridge now scan every dword with offset `0x3C`, because their RSMU message register is not 8-byte aligned. Splash screen not adopted. |
+| `978070c` Debug report generator | Not adopted. This fork has its own export and report path. |
+| `0d3d6b8`, `5175ee3` DPI scaling fixes | Superseded. This fork already declares per-monitor v2 DPI in `app.config`, sizes dynamic controls from DPI, and creates no GDI+ objects before WinForms starts. That early GDI+ use, from upstream's splash screen and theme statics, is what upstream's manifest `dpiAware` change works around. |
+| `4fc7980` System info layout | Not adopted. It is designer layout for upstream's form. |
+| `63ffcf0` PM table monitor resize | Not applicable. It fixes resizing under upstream's `ThemedForm`, which this fork does not use. |
+| `28336d3` Screenshot | Not adopted. It shows upstream's themed UI. |
+| `74a5f27` SMU command limit `0xFFF` | **Ported.** The command field accepts up to `0xFFF`. The value already reaches `SendSmuCommand` unmasked. |
+
+Hardware validation still outstanding: run the SMU scan on at least one Zen 2/3 desktop
+part and one Raphael or Granite Ridge part. Confirm that it finds the known RSMU/MP1
+mailboxes and that the SMU still answers afterwards.
+
+References: [upstream tip](https://github.com/irusanov/SMUDebugTool/commit/74a5f2776ae5b3a354055fc142005f618746f403).
