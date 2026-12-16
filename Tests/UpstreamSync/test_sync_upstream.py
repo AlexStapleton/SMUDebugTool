@@ -137,9 +137,23 @@ class PublicationTests(unittest.TestCase):
     def test_repeated_conflict_reuses_issue_without_repeated_updates(self):
         plan = sync.Plan("blocked", "b" * 40, "new commit", "Manual conflicts")
         item = {"number": 42, "body": sync.report_body(plan)}
-        with patch.object(sync, "api", return_value=[item]) as api:
+        with patch.object(sync, "issues_enabled", return_value=True), \
+                patch.object(sync, "api", return_value=[item]) as api:
             sync.attention("Fixture/Repo", plan)
         api.assert_called_once()
+
+    def test_conflict_with_issues_disabled_warns_instead_of_failing(self):
+        plan = sync.Plan("blocked", "d" * 40, "new commit", "Manual merge conflicts:\n\nProgram.cs")
+        with tempfile.TemporaryDirectory() as folder:
+            summary = Path(folder) / "summary.md"
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}, clear=True), \
+                    patch.object(sync, "issues_enabled", return_value=False), \
+                    patch.object(sync, "api") as api, \
+                    patch("builtins.print") as printed:
+                sync.attention("Fixture/Repo", plan)
+            api.assert_not_called()
+            self.assertIn("Program.cs", summary.read_text(encoding="utf-8"))
+        self.assertTrue(any(str(c.args[0]).startswith("::warning") for c in printed.call_args_list))
 
     def test_current_plan_has_no_github_mutations_or_ci_dispatch(self):
         with patch.dict(os.environ, {"GH_REPO": "Fixture/Repo"}, clear=True), \
