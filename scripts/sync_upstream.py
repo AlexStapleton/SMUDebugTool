@@ -69,8 +69,15 @@ def api(method, endpoint, payload=None):
     if payload is not None:
         args += ["--input", "-"]
     result = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
-                            text=True, encoding="utf-8", capture_output=True, check=True)
+                            text=True, encoding="utf-8", capture_output=True)
+    if result.returncode:
+        # Surface GitHub's reason; a bare CalledProcessError hides it from the job log.
+        raise RuntimeError(f"gh api {method} {endpoint} failed: {(result.stderr or result.stdout).strip()}")
     return json.loads(result.stdout) if result.stdout.strip() else None
+
+
+def issues_enabled(repo):
+    return bool(api("GET", f"repos/{repo}").get("has_issues"))
 
 
 def report_body(plan):
@@ -85,6 +92,14 @@ def report_body(plan):
 
 def attention(repo, plan):
     title = "Upstream sync needs manual resolution"
+    if not issues_enabled(repo):
+        # Forks start with Issues off; report through the run instead of crashing on POST /issues.
+        print(f"::warning title={title}::Issues are disabled on {repo}; the report is in the job summary. "
+              + plan.reason.replace("\n", "%0A"))
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                summary.write("\n" + report_body(plan) + "\n")
+        return
     page = 1
     while True:
         items = api("GET", f"repos/{repo}/issues?state=open&per_page=100&page={page}")
